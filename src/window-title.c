@@ -13,11 +13,19 @@
  * beside bin\ or darner\) says title_stats=0 or doesn't say it: Ignition's Settings > "Show the frame rate in the game
  * window's title". Without Ignition (no launcher.ini) it stays.
  *
+ * The taskbar names a window after its program, larp.exe, with the icon it once read for that file, in its right-click
+ * menu too. With Ignition (which starts the game with its own path in IGNITION_EXE), the plugin gives the window the
+ * name Grand Theft Auto VI, Ignition's app ID and the command that starts the game again (Ignition --play), as the
+ * window is made: the taskbar reads them as the window first shows, so it doesn't have to be hidden and shown again.
+ *
  * Only the few pieces of VISE's C ABI (sdk/include/vise.h, ABI 1.x, MIT) this needs are declared here.
  * Build: build.cmd (MSVC, x64). MIT licence.
  */
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
+#include <shellapi.h>
+#include <propsys.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -41,11 +49,14 @@ typedef struct vise_plugin_info_v1 {
     vise_str_view_t name, version, author;
 } vise_plugin_info_v1;
 
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 static const WCHAR CODENAME[] = L"Americas";
 static const WCHAR NAME[] = L"Grand Theft Auto VI";
 static const WCHAR PROP[] = L"window-title.orig"; /* the window's own procedure, kept on the window */
+static const WCHAR NAMED[] = L"window-title.taskbar"; /* the taskbar identity is on the window */
+static const WCHAR APP_ID[] = L"CNF.Ignition.Launcher"; /* Ignition's (Native.AppId), as Ignition gives Darner's window */
 
+static WCHAR g_relaunch[MAX_PATH + 16]; /* "Ignition.exe" --play, or empty without Ignition */
 static WCHAR g_ini[MAX_PATH];
 static HINSTANCE g_self;
 static HICON g_big, g_small; /* the logo, loaded once and kept */
@@ -103,6 +114,50 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     return CallWindowProcW(orig, hwnd, msg, w, l);
 }
 
+static BOOL game_title(HWND hwnd)
+{
+    WCHAR title[256];
+    if (InternalGetWindowText(hwnd, title, 256) <= 0) return FALSE;
+    return starts(title, CODENAME) || starts(title, NAME);
+}
+
+static void put(IPropertyStore *store, DWORD pid, const WCHAR *value)
+{
+    /* PKEY_AppUserModel_*: 5 the ID, 2 RelaunchCommand, 4 RelaunchDisplayNameResource */
+    PROPERTYKEY key = { { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, pid };
+    PROPVARIANT v;
+    ZeroMemory(&v, sizeof v);
+    v.vt = VT_LPWSTR;
+    v.pwszVal = (LPWSTR)value; /* SetValue copies it */
+    IPropertyStore_SetValue(store, &key, &v);
+}
+
+/* The taskbar's name, app ID and relaunch command on the window, once (only with Ignition). */
+static void identity(HWND hwnd)
+{
+    IPropertyStore *store = NULL;
+    if (!g_relaunch[0] || GetPropW(hwnd, NAMED)) return;
+    HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED); /* the thread's own apartment stays as it is */
+    if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, &IID_IPropertyStore, (void **)&store)) && store)
+    {
+        put(store, 5, APP_ID);
+        put(store, 2, g_relaunch);
+        put(store, 4, NAME);
+        IPropertyStore_Commit(store);
+        IPropertyStore_Release(store);
+        SetPropW(hwnd, NAMED, (HANDLE)1);
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+}
+
+/* A window of this process made or renamed: on the game's own thread (WINEVENT_INCONTEXT), before it shows. */
+static void CALLBACK made(HWINEVENTHOOK hook, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD thread, DWORD time)
+{
+    (void)hook; (void)ev; (void)thread; (void)time;
+    if (!hwnd || obj != OBJID_WINDOW || child != CHILDID_SELF || GetAncestor(hwnd, GA_ROOT) != hwnd) return;
+    if (!IsWindowVisible(hwnd) && game_title(hwnd)) identity(hwnd);
+}
+
 /* the game's window: one of this process's, titled with the codename or the name */
 static BOOL CALLBACK each(HWND hwnd, LPARAM unused)
 {
@@ -111,6 +166,13 @@ static BOOL CALLBACK each(HWND hwnd, LPARAM unused)
     (void)unused;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid != GetCurrentProcessId()) return TRUE;
+    /* a game window the hook missed: named for the taskbar while it's still hidden; one shown already would have
+       to be hidden and shown again for it, which can take the game's focus, so it is only counted */
+    if (g_relaunch[0] && !GetPropW(hwnd, NAMED) && game_title(hwnd))
+    {
+        if (!IsWindowVisible(hwnd)) identity(hwnd);
+        else SetPropW(hwnd, NAMED, (HANDLE)2);
+    }
     if ((WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == proc) return TRUE;
     if (InternalGetWindowText(hwnd, title, 256) <= 0) return TRUE;
     if (!starts(title, CODENAME) && !starts(title, NAME)) return TRUE;
@@ -218,10 +280,29 @@ __declspec(dllexport) vise_status_t __cdecl vise_plugin_init(const vise_host_api
     if (!find_ini()) g_ini[0] = 0;
     g_big = (HICON)LoadImageW(g_self, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
     g_small = (HICON)LoadImageW(g_self, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+
+    /* the taskbar's name for the window, with Ignition: set by the window's own thread as it is made or named */
+    WCHAR exe[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"IGNITION_EXE", exe, MAX_PATH);
+    BOOL hooked = FALSE;
+    if (n > 0 && n < MAX_PATH)
+    {
+        wsprintfW(g_relaunch, L"\"%s\" --play", exe);
+        hooked = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, g_self, made, GetCurrentProcessId(), 0, WINEVENT_INCONTEXT) != NULL;
+        hooked = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, g_self, made, GetCurrentProcessId(), 0, WINEVENT_INCONTEXT) != NULL && hooked;
+    }
+
     HANDLE t = CreateThread(NULL, 0, watch, NULL, 0, NULL);
     if (t) CloseHandle(t);
-    if (host->log) host->log(host->ctx, t ? VISE_LOG_INFO : VISE_LOG_ERROR,
-                             view(t ? "window-title " VERSION ": keeps the window titled Grand Theft Auto VI, with its logo" : "window-title: could not start"));
+    if (host->log)
+    {
+        host->log(host->ctx, t ? VISE_LOG_INFO : VISE_LOG_ERROR,
+                  view(t ? "window-title " VERSION ": keeps the window titled Grand Theft Auto VI, with its logo" : "window-title: could not start"));
+        host->log(host->ctx, hooked || !g_relaunch[0] ? VISE_LOG_INFO : VISE_LOG_WARN,
+                  view(!g_relaunch[0] ? "window-title: no IGNITION_EXE, the taskbar keeps larp's name"
+                       : hooked ? "window-title: names the window Grand Theft Auto VI in the taskbar"
+                       : "window-title: can't watch for the window; the taskbar may keep larp's name"));
+    }
     return VISE_OK;
 }
 

@@ -17,6 +17,12 @@ The easiest way is Ignition's Mods tab: find **Window Title** and press Install.
 By hand: download `window-title.asi` from [Releases](../../releases) and put it in VISE's `plugins` folder, beside
 larp.exe (`bin\plugins\`) or darner.exe (`darner\plugins\`). It needs [VISE](https://github.com/letilav0/VISE).
 
+## The taskbar
+
+Windows names a window in the taskbar after its program, so a right-click on the game showed larp.exe with an old
+icon. With Ignition 1.11.1 or later, the plugin gives the window the name Grand Theft Auto VI and Ignition's taskbar
+button, and the right-click menu starts the game again through Ignition. Without Ignition, the taskbar keeps larp's name.
+
 ## The frame rate in the title
 
 larp adds its frame rate after the title (" | larp 60 fps 16.7 ms/frame"). With Ignition, the plugin follows

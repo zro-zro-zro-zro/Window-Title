@@ -1,0 +1,218 @@
+/*
+ * window-title.asi: a VISE plugin that keeps the game's window titled "Grand Theft Auto VI".
+ *
+ * The game names its window after its codename, "Americas", and larp writes that title again every second with its
+ * frame rate after it. A launcher renaming the window from outside always loses that race for a moment, so the
+ * title flips back and forth. This plugin runs inside the game: it catches every new title before Windows shows it
+ * (WM_SETTEXT, by subclassing the window) and puts "Grand Theft Auto VI" in place of "Americas".
+ *
+ * The frame rate larp adds (" | larp 60 fps 16.7 ms/frame ...") stays, unless Ignition's launcher.ini (two folders up,
+ * beside bin\ or darner\) says title_stats=0 or doesn't say it: Ignition's Settings > "Show the frame rate in the game
+ * window's title". Without Ignition (no launcher.ini) it stays.
+ *
+ * Only the few pieces of VISE's C ABI (sdk/include/vise.h, ABI 1.x, MIT) this needs are declared here.
+ * Build: build.cmd (MSVC, x64). MIT licence.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stddef.h>
+
+typedef enum { VISE_OK = 0, VISE_ERR_INVALID_ARG = 1, VISE_ERR_ABI_MISMATCH = 2 } vise_status_t;
+typedef struct { const char *data; size_t len; } vise_str_view_t;
+typedef enum { VISE_LOG_INFO = 2, VISE_LOG_WARN = 3, VISE_LOG_ERROR = 4 } vise_log_level_t;
+
+typedef struct vise_host_api_v1 {
+    uint32_t size;
+    uint16_t abi_major;
+    uint16_t abi_minor;
+    void *ctx;
+    void (__cdecl *log)(void *ctx, vise_log_level_t level, vise_str_view_t message);
+    /* the rest of the table isn't used */
+} vise_host_api_v1;
+
+typedef struct vise_plugin_info_v1 {
+    uint32_t size;
+    uint16_t abi_major;
+    uint16_t abi_minor;
+    vise_str_view_t name, version, author;
+} vise_plugin_info_v1;
+
+#define VERSION "1.0.0"
+static const WCHAR CODENAME[] = L"Americas";
+static const WCHAR NAME[] = L"Grand Theft Auto VI";
+static const WCHAR PROP[] = L"window-title.orig"; /* the window's own procedure, kept on the window */
+
+static WCHAR g_ini[MAX_PATH];
+static volatile LONG g_keep_stats = 1;
+
+static vise_str_view_t view(const char *s) { vise_str_view_t v = { s, (size_t)lstrlenA(s) }; return v; }
+
+static BOOL starts(const WCHAR *s, const WCHAR *prefix)
+{
+    int n = lstrlenW(prefix);
+    return s && CompareStringOrdinal(s, min(lstrlenW(s), n), prefix, n, FALSE) == CSTR_EQUAL;
+}
+
+/* where larp's frame rate starts in the rest of a title (" | ... fps"), or NULL */
+static const WCHAR *stats(const WCHAR *rest)
+{
+    for (const WCHAR *p = rest; *p; p++)
+    {
+        if (p[0] != L' ' || p[1] != L'|' || p[2] != L' ') continue;
+        for (const WCHAR *q = p; *q; q++)
+            if (starts(q, L"fps") || starts(q, L"ms/frame")) return p;
+    }
+    return NULL;
+}
+
+static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
+{
+    WNDPROC orig = (WNDPROC)GetPropW(hwnd, PROP);
+    if (!orig) return DefWindowProcW(hwnd, msg, w, l);
+    if (msg == WM_SETTEXT && l)
+    {
+        const WCHAR *text = (const WCHAR *)l, *rest = NULL;
+        if (starts(text, CODENAME)) rest = text + lstrlenW(CODENAME);
+        else if (starts(text, NAME)) rest = text + lstrlenW(NAME);
+        if (rest)
+        {
+            WCHAR buf[512];
+            int keep = lstrlenW(rest);
+            const WCHAR *cut = g_keep_stats ? NULL : stats(rest);
+            if (cut) keep = (int)(cut - rest);
+            if (keep > (int)(sizeof buf / sizeof buf[0]) - lstrlenW(NAME) - 1) keep = (int)(sizeof buf / sizeof buf[0]) - lstrlenW(NAME) - 1;
+            lstrcpyW(buf, NAME);
+            lstrcpynW(buf + lstrlenW(NAME), rest, keep + 1);
+            return CallWindowProcW(orig, hwnd, msg, w, (LPARAM)buf);
+        }
+    }
+    if (msg == WM_NCDESTROY)
+    {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
+        RemovePropW(hwnd, PROP);
+    }
+    return CallWindowProcW(orig, hwnd, msg, w, l);
+}
+
+/* the game's window: one of this process's, titled with the codename or the name */
+static BOOL CALLBACK each(HWND hwnd, LPARAM unused)
+{
+    DWORD pid = 0;
+    WCHAR title[256];
+    (void)unused;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if ((WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == proc) return TRUE;
+    if (InternalGetWindowText(hwnd, title, 256) <= 0) return TRUE;
+    if (!starts(title, CODENAME) && !starts(title, NAME)) return TRUE;
+    LONG_PTR orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if (!orig || !SetPropW(hwnd, PROP, (HANDLE)orig)) return TRUE;
+    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)proc);
+    SetWindowTextW(hwnd, title); /* the title it has now, through the plugin once */
+    return TRUE;
+}
+
+/* s without the spaces around it (cut in place) */
+static char *trim(char *s)
+{
+    char *end;
+    while (*s == ' ' || *s == '\t') s++;
+    end = s + lstrlenA(s);
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) *--end = 0;
+    return s;
+}
+
+/* launcher.ini: title_stats=1 keeps larp's frame rate; without the file it's kept too */
+static void read_ini(void)
+{
+    char data[8192];
+    DWORD n = 0;
+    LONG keep = 1;
+    HANDLE f = CreateFileW(g_ini, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE)
+    {
+        keep = 0; /* Ignition's default: off */
+        if (ReadFile(f, data, sizeof data - 1, &n, NULL))
+        {
+            data[n] = 0;
+            for (char *line = data; *line;)
+            {
+                char *next = line, *eq = NULL;
+                while (*next && *next != '\n') next++;
+                if (*next) *next++ = 0;
+                for (char *c = line; *c; c++) if (*c == ';' || *c == '#') { *c = 0; break; } /* comments */
+                for (char *c = line; *c; c++) if (*c == '=') { eq = c; break; }
+                if (eq)
+                {
+                    *eq = 0;
+                    if (!lstrcmpiA(trim(line), "title_stats")) keep = !lstrcmpA(trim(eq + 1), "1");
+                }
+                line = next;
+            }
+        }
+        CloseHandle(f);
+    }
+    InterlockedExchange(&g_keep_stats, keep);
+}
+
+static DWORD WINAPI watch(LPVOID unused)
+{
+    (void)unused;
+    for (;;)
+    {
+        read_ini();
+        EnumWindows(each, 0);
+        Sleep(1000);
+    }
+}
+
+/* <root>\bin\plugins\NNN-window-title.asi -> <root>\launcher.ini */
+static BOOL find_ini(void)
+{
+    HMODULE self = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(void *)&find_ini, &self)) return FALSE;
+    DWORD n = GetModuleFileNameW(self, g_ini, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return FALSE;
+    for (int up = 0; up < 3; up++) /* the file name, plugins, bin */
+    {
+        WCHAR *cut = NULL;
+        for (WCHAR *c = g_ini; *c; c++) if (*c == L'\\' || *c == L'/') cut = c;
+        if (!cut) return FALSE;
+        *cut = 0;
+    }
+    if (lstrlenW(g_ini) + 14 >= MAX_PATH) return FALSE;
+    lstrcatW(g_ini, L"\\launcher.ini");
+    return TRUE;
+}
+
+__declspec(dllexport) vise_status_t __cdecl vise_plugin_init(const vise_host_api_v1 *host, vise_plugin_info_v1 *info)
+{
+    HMODULE pinned = NULL;
+    if (!host || !info || host->size < sizeof(vise_host_api_v1)) return VISE_ERR_INVALID_ARG;
+    if (host->abi_major != 1) return VISE_ERR_ABI_MISMATCH;
+    /* VISE zeroes this and turns away (and unloads) a plugin whose size is too small: every field is filled */
+    info->size = (uint32_t)sizeof(vise_plugin_info_v1);
+    info->abi_major = 1;
+    info->abi_minor = 1;
+    info->name = view("window-title");
+    info->version = view(VERSION);
+    info->author = view("zro");
+
+    /* the window's procedure is in this file: it must never be unloaded */
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)(void *)&proc, &pinned);
+    if (!find_ini()) g_ini[0] = 0;
+    HANDLE t = CreateThread(NULL, 0, watch, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    if (host->log) host->log(host->ctx, t ? VISE_LOG_INFO : VISE_LOG_ERROR,
+                             view(t ? "window-title " VERSION ": keeps the window titled Grand Theft Auto VI" : "window-title: could not start"));
+    return VISE_OK;
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)
+{
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(h);
+    return TRUE;
+}

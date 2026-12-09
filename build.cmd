@@ -7,6 +7,7 @@ if not defined VS (echo No Visual Studio C++ tools found. & exit /b 1)
 call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul || exit /b 1
 cd /d "%~dp0"
 if not exist out mkdir out
-cl /nologo /O1 /GS- /MT /W4 /LD src\window-title.c /Fo:out\ /Fe:out\window-title.asi /link /NOLOGO /DLL kernel32.lib user32.lib || exit /b 1
-del /q out\window-title.obj out\window-title.lib out\window-title.exp 2>nul
+rc /nologo /fo out\window-title.res src\window-title.rc || exit /b 1
+cl /nologo /O1 /GS- /MT /W4 /LD src\window-title.c out\window-title.res /Fo:out\ /Fe:out\window-title.asi /link /NOLOGO /DLL kernel32.lib user32.lib || exit /b 1
+del /q out\window-title.obj out\window-title.lib out\window-title.exp out\window-title.res 2>nul
 echo built %~dp0out\window-title.asi

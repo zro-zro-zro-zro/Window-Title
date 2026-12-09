@@ -1,10 +1,13 @@
 /*
- * window-title.asi: a VISE plugin that keeps the game's window titled "Grand Theft Auto VI".
+ * window-title.asi: a VISE plugin that keeps the game's window titled "Grand Theft Auto VI", with the game's logo.
  *
  * The game names its window after its codename, "Americas", and larp writes that title again every second with its
  * frame rate after it. A launcher renaming the window from outside always loses that race for a moment, so the
  * title flips back and forth. This plugin runs inside the game: it catches every new title before Windows shows it
  * (WM_SETTEXT, by subclassing the window) and puts "Grand Theft Auto VI" in place of "Americas".
+ *
+ * The same goes for the window's icon: the plugin puts the logo in its own file (logo.ico, resource 1) on the window,
+ * and every icon the game or another program sets later (WM_SETICON) becomes the logo too.
  *
  * The frame rate larp adds (" | larp 60 fps 16.7 ms/frame ...") stays, unless Ignition's launcher.ini (two folders up,
  * beside bin\ or darner\) says title_stats=0 or doesn't say it: Ignition's Settings > "Show the frame rate in the game
@@ -38,12 +41,14 @@ typedef struct vise_plugin_info_v1 {
     vise_str_view_t name, version, author;
 } vise_plugin_info_v1;
 
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 static const WCHAR CODENAME[] = L"Americas";
 static const WCHAR NAME[] = L"Grand Theft Auto VI";
 static const WCHAR PROP[] = L"window-title.orig"; /* the window's own procedure, kept on the window */
 
 static WCHAR g_ini[MAX_PATH];
+static HINSTANCE g_self;
+static HICON g_big, g_small; /* the logo, loaded once and kept */
 static volatile LONG g_keep_stats = 1;
 
 static vise_str_view_t view(const char *s) { vise_str_view_t v = { s, (size_t)lstrlenA(s) }; return v; }
@@ -87,6 +92,9 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             return CallWindowProcW(orig, hwnd, msg, w, (LPARAM)buf);
         }
     }
+    /* ICON_BIG is 1, ICON_SMALL 0 and ICON_SMALL2 2: the logo of that size goes on instead */
+    if (msg == WM_SETICON && g_big && g_small)
+        return CallWindowProcW(orig, hwnd, msg, w, (LPARAM)(w == ICON_BIG ? g_big : g_small));
     if (msg == WM_NCDESTROY)
     {
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)orig);
@@ -110,6 +118,11 @@ static BOOL CALLBACK each(HWND hwnd, LPARAM unused)
     if (!orig || !SetPropW(hwnd, PROP, (HANDLE)orig)) return TRUE;
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)proc);
     SetWindowTextW(hwnd, title); /* the title it has now, through the plugin once */
+    if (g_big && g_small) /* the logo, through the plugin (the icons sent here are swapped for it anyway) */
+    {
+        SendMessageTimeoutW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_big, SMTO_ABORTIFHUNG, 1000, NULL);
+        SendMessageTimeoutW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_small, SMTO_ABORTIFHUNG, 1000, NULL);
+    }
     return TRUE;
 }
 
@@ -203,16 +216,18 @@ __declspec(dllexport) vise_status_t __cdecl vise_plugin_init(const vise_host_api
     /* the window's procedure is in this file: it must never be unloaded */
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)(void *)&proc, &pinned);
     if (!find_ini()) g_ini[0] = 0;
+    g_big = (HICON)LoadImageW(g_self, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    g_small = (HICON)LoadImageW(g_self, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     HANDLE t = CreateThread(NULL, 0, watch, NULL, 0, NULL);
     if (t) CloseHandle(t);
     if (host->log) host->log(host->ctx, t ? VISE_LOG_INFO : VISE_LOG_ERROR,
-                             view(t ? "window-title " VERSION ": keeps the window titled Grand Theft Auto VI" : "window-title: could not start"));
+                             view(t ? "window-title " VERSION ": keeps the window titled Grand Theft Auto VI, with its logo" : "window-title: could not start"));
     return VISE_OK;
 }
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
-    if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(h);
+    if (reason == DLL_PROCESS_ATTACH) { g_self = h; DisableThreadLibraryCalls(h); }
     return TRUE;
 }
